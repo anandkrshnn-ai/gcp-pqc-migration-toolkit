@@ -1,7 +1,23 @@
 import json
 import os
+import re
 import sys
 import argparse
+
+def parse_resource_name(res_name: str) -> dict:
+    """Extracts project, location, key ring and resource id from a scanned resource name.
+
+    Missing parts are returned as upper-case placeholders (e.g. PROJECT_ID) so generated
+    manifests are obviously incomplete rather than silently pointing at a demo project.
+    """
+    def grab(pattern: str, default: str) -> str:
+        m = re.search(pattern, res_name)
+        return m.group(1) if m else default
+    return {
+        "project": grab(r"projects/([^/]+)", "PROJECT_ID"),
+        "location": grab(r"locations/([^/]+)", "LOCATION"),
+        "keyring": grab(r"keyRings/([^/]+)", "KEY_RING"),
+    }
 
 def generate_remediation_plan(findings: list, output_dir: str):
     """Parses compliance findings and outputs remediation manifests and scripts."""
@@ -21,6 +37,7 @@ def generate_remediation_plan(findings: list, output_dir: str):
     plan_md.append("This document outlines the required actions to migrate identified classical/vulnerable algorithms to quantum-safe configurations.\n")
     plan_md.append("## Remediation Steps Summary\n")
     
+    ssl_policies_by_project: dict = {}  # project -> remediated SSL policy resource paths
     kms_count = 0
     ssl_count = 0
     cert_count = 0
@@ -33,6 +50,8 @@ def generate_remediation_plan(findings: list, output_dir: str):
         res_type = f.get("resource_type", "")
         algo = f.get("algorithm", "")
         base_name = res_name.split("/")[-1] if "/" in res_name else "resource"
+        ctx = parse_resource_name(res_name)
+        project, location, keyring = ctx["project"], ctx["location"], ctx["keyring"]
         
         if res_type == "kms.CryptoKey":
             kms_count += 1
@@ -40,7 +59,7 @@ def generate_remediation_plan(findings: list, output_dir: str):
             tf_infra.append(f"""# Remediation for classical KMS key: {res_name}
 resource "google_kms_crypto_key" "pqc_kek_{base_name}" {{
   name            = "pqc-wrapped-{base_name}"
-  key_ring        = "projects/pqc-demo-project/locations/us-central1/keyRings/ring-1"
+  key_ring        = "projects/{project}/locations/{location}/keyRings/{keyring}"
   purpose         = "ENCRYPT_DECRYPT"
   rotation_period = "7776000s" # 90 days
   
@@ -53,7 +72,7 @@ resource "google_kms_crypto_key" "pqc_kek_{base_name}" {{
 }}
 """)
             gcloud_cmds.append(f"echo '[*] Rotating KMS Key {base_name} to symmetric hybrid wrap pattern...'")
-            gcloud_cmds.append(f"gcloud kms keys versions create --key=pqc-wrapped-{base_name} --keyring=ring-1 --location=us-central1 --algorithm=google-symmetric-encryption\n")
+            gcloud_cmds.append(f"gcloud kms keys versions create --key=pqc-wrapped-{base_name} --keyring={keyring} --location={location} --project={project}\n")
             
             plan_md.append(f"- **[KMS Key]** `{res_name}` is classical ({algo}).")
             plan_md.append(f"  - *Action*: Deploy symmetric wrapping KEK (`pqc-wrapped-{base_name}`) to wrap ML-DSA/ML-KEM payload key pairs in-app.")
@@ -64,35 +83,42 @@ resource "google_kms_crypto_key" "pqc_kek_{base_name}" {{
             tf_infra.append(f"""# Remediation for legacy SSL Policy: {res_name}
 resource "google_compute_ssl_policy" "remediated_{base_name}" {{
   name            = "pqc-compat-{base_name}"
-  profile         = "MODERN"
-  min_tls_version = "TLS_1_3" # Enforces hybrid PQC key exchange
+  project         = "{project}"
+  profile         = "RESTRICTED"
+  min_tls_version = "TLS_1_3"
+  # Hybrid post-quantum key exchange (post_quantum_key_exchange = ENABLED) is applied by remediate.sh.
 }}
 """)
-            
-            # Org Policy Constraint
-            tf_policies.append(f"""# Enforce TLS 1.3 restriction on load balancers
-resource "google_org_policy_policy" "restrict_tls_version_{base_name}" {{
-  name   = "projects/pqc-demo-project/policies/compute.restrictLoadBalancerCryptoPolicies"
-  parent = "projects/pqc-demo-project"
-  spec {{
-    rules {{
-      enforce = "TRUE"
-    }}
-  }}
-}}
-""")
+            ssl_policies_by_project.setdefault(project, []).append(f"projects/{project}/global/sslPolicies/pqc-compat-{base_name}")
             
             gcloud_cmds.append(f"echo '[*] Updating SSL Policy {base_name} to TLS 1.3...'")
-            gcloud_cmds.append(f"gcloud compute ssl-policies update {base_name} --min-tls-version=TLS_1_3\n")
+            gcloud_cmds.append(f"gcloud compute ssl-policies update {base_name} --global --project={project} --min-tls-version=1.3 --profile=RESTRICTED --post-quantum-key-exchange=ENABLED\n")
             
             plan_md.append(f"- **[SSL Policy]** `{res_name}` uses legacy TLS ({algo}).")
-            plan_md.append(f"  - *Action*: Update policy to modern profile and restrict min version to `TLS_1_3` to enforce post-quantum cipher support.")
+            plan_md.append(f"  - *Action*: Update policy to the `RESTRICTED` profile, enable post-quantum key exchange and restrict min version to `TLS_1_3` to enforce post-quantum cipher support.")
             
         elif res_type == "certificatemanager.Certificate":
             cert_count += 1
             # Cert plan
             plan_md.append(f"- **[Certificate]** `{res_name}` is classical RSA/ECDSA ({algo}).")
             plan_md.append("  - *Action*: Deploy hybrid dual-certificate wrappers on application endpoints to support classical + PQC clients during transition.")
+
+    # Org policy constraints are list-style: one policy per project allowing the remediated SSL policies
+    for project, policy_paths in ssl_policies_by_project.items():
+        allowed = ", ".join(f'"{p}"' for p in policy_paths)
+        tf_policies.append(f"""# Restrict load balancers in {project} to the remediated TLS 1.3 SSL policies
+resource "google_org_policy_policy" "restrict_tls_version_{project.replace('-', '_')}" {{
+  name   = "projects/{project}/policies/compute.restrictLoadBalancerCryptoPolicies"
+  parent = "projects/{project}"
+  spec {{
+    rules {{
+      values {{
+        allowed_values = [{allowed}]
+      }}
+    }}
+  }}
+}}
+""")
 
     # Write files
     with open(os.path.join(output_dir, "remediate_infra.tf"), "w", encoding="utf-8") as f:

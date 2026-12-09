@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       project_id:
-        description: 'Target GCP Project ID'
-        required: true
-        default: 'pqc-demo-project'
+        description: 'Target GCP Project ID (defaults to the GCP_PROJECT_ID repository variable, then the service account key project)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -33,29 +33,44 @@ jobs:
           pip install --upgrade pip
           pip install -e .[gcp]
 
+      - name: Check GCP credentials
+        id: creds
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          if [ -n "$GCP_SA_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=PQC scan skipped::No GCP_SA_KEY secret is configured, so no real scan was run. Add a read-only service account key as the GCP_SA_KEY secret (and optionally a GCP_PROJECT_ID variable) to enable scheduled scans."
+          fi
+
       - name: Authenticate to Google Cloud
-        # Skip credential load in dummy/mock modes; configure real service account key if running real project scans
+        # No continue-on-error: if credentials are configured but invalid, the job must fail.
+        if: steps.creds.outputs.configured == 'true'
         id: 'auth'
         uses: 'google-github-actions/auth@v2'
         with:
           credentials_json: '${{ secrets.GCP_SA_KEY }}'
-        continue-on-error: true
 
       - name: Run PQC Inventory Scan
+        if: steps.creds.outputs.configured == 'true'
+        env:
+          PROJECT_ID: ${{ inputs.project_id || vars.GCP_PROJECT_ID || steps.auth.outputs.project_id }}
         run: |
-          # If credentials failed, default run in --demo mode to showcase workflow
-          if [ "${{ steps.auth.outputs.project_id }}" != "" ]; then
-            python scanners/gcp_pqc_inventory_scanner.py --project ${{ steps.auth.outputs.project_id }}
-          else
-            echo "[*] Google Cloud authentication missing or failed. Defaulting to PQC --demo scan..."
-            python scanners/gcp_pqc_inventory_scanner.py --demo
+          if [ -z "$PROJECT_ID" ]; then
+            echo "::error::No target project. Set the project_id input or the GCP_PROJECT_ID repository variable."
+            exit 1
           fi
+          python scanners/gcp_pqc_inventory_scanner.py --project "$PROJECT_ID"
 
       - name: Generate Remediation Artifacts
+        if: steps.creds.outputs.configured == 'true'
         run: |
           python scanners/pqc_remediator.py --report pqc_compliance_report.json --output-dir remediation
 
       - name: Run CI Orchestrator & Open Auto-Remediation PR
+        if: steps.creds.outputs.configured == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

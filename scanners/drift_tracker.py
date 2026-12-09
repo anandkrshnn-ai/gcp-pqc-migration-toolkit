@@ -4,6 +4,20 @@ from typing import Dict, Any
 
 DB_PATH = "pqc_drift_history.db"
 
+# Classifications that count as post-quantum ready. SYMMETRIC assets (AES/HMAC) are already
+# quantum-resistant and not a PQC migration target, so they are excluded from the score.
+PQC_READY_CLASSES = ("NATIVE_PQC", "HYBRID")
+
+def compute_maturity(findings: list[dict]) -> tuple[int, int, int]:
+    """Returns (maturity_score_percent, ready_assets, applicable_assets) for a list of findings."""
+    applicable = [f for f in findings if f.get("crypto_classification") != "SYMMETRIC"]
+    ready = sum(1 for f in applicable if f.get("crypto_classification") in PQC_READY_CLASSES)
+    if not findings:
+        return 0, 0, 0
+    if not applicable:
+        return 100, 0, 0  # Only quantum-resistant symmetric assets: nothing to migrate
+    return int((ready / len(applicable)) * 100), ready, len(applicable)
+
 def init_db():
     """Initializes the database schema if it doesn't already exist."""
     conn = sqlite3.connect(DB_PATH)
@@ -45,8 +59,7 @@ def record_scan(project_id: str, findings: list[dict]) -> int:
     cursor = conn.cursor()
     
     total = len(findings)
-    compliant = sum(1 for f in findings if f.get("crypto_classification") in ["NATIVE_PQC", "HYBRID"])
-    maturity_score = int((compliant / total) * 100) if total > 0 else 0
+    maturity_score, compliant, _ = compute_maturity(findings)
     
     # Insert scan history
     cursor.execute("""
@@ -111,9 +124,7 @@ def check_for_drift(project_id: str, new_findings: list[dict]) -> dict:
     conn.close()
     
     # Calculate new maturity score
-    total = len(new_findings)
-    compliant = sum(1 for f in new_findings if f.get("crypto_classification") in ["NATIVE_PQC", "HYBRID"])
-    new_maturity = int((compliant / total) * 100) if total > 0 else 0
+    new_maturity, _, _ = compute_maturity(new_findings)
     
     newly_classical_assets = []
     downgraded_assets = []
@@ -125,7 +136,7 @@ def check_for_drift(project_id: str, new_findings: list[dict]) -> dict:
         if name in prev_assets:
             prev_class = prev_assets[name]
             # Checked if it downgraded from PQC/Hybrid to Classical
-            if prev_class in ["NATIVE_PQC", "HYBRID"] and curr_class == "CLASSICAL":
+            if prev_class in PQC_READY_CLASSES and curr_class == "CLASSICAL":
                 downgraded_assets.append(name)
         else:
             # Newly introduced asset that is Classical (not PQC ready)
