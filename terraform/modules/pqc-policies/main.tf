@@ -4,7 +4,7 @@
 resource "google_compute_ssl_policy" "pqc_ssl_policy" {
   name            = "pqc-compliant-ssl-policy"
   project         = var.project_id
-  profile         = "MODERN"
+  profile         = "RESTRICTED"
   min_tls_version = "TLS_1_3"
 }
 

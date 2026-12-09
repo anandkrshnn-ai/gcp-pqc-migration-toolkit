@@ -23,7 +23,7 @@ python scanners/report_attester.py
 echo ""
 # 4. Verify signed report
 echo "[Step 4] Cryptographically verifying the signed report envelope..."
-python scanners/verify_report.py
+python scanners/verify_report.py --pubkey pqc_attestation_pub.pem
 
 echo ""
 # 5. Generate Policy-as-Code remediations

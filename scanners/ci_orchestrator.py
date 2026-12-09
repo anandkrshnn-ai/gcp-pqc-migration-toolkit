@@ -47,7 +47,8 @@ def execute_git_workflow(output_dir: str, findings: list):
     
     # Add generated files
     print("[*] Staging remediation manifests...")
-    subprocess.run(["git", "add", output_dir], check=True)
+    # remediation/ is listed in .gitignore (generated output), so it must be force-added
+    subprocess.run(["git", "add", "-f", output_dir], check=True)
     subprocess.run(["git", "add", ".gitignore"], check=True)
     
     # Commit

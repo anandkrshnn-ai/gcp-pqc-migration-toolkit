@@ -4,7 +4,14 @@ import json
 import csv
 import argparse
 import uuid
-from typing import Dict, Any, TypedDict
+from typing import Dict, Any, List, Optional, TypedDict
+
+# Support both `python scanners/gcp_pqc_inventory_scanner.py` and the installed
+# `gcp-pqc-scan` entry point (scanners.gcp_pqc_inventory_scanner).
+try:
+    from .drift_tracker import PQC_READY_CLASSES, compute_maturity, check_for_drift, record_scan
+except ImportError:
+    from drift_tracker import PQC_READY_CLASSES, compute_maturity, check_for_drift, record_scan
 
 # Stable Finding schema definitions
 class Finding(TypedDict):
@@ -15,7 +22,7 @@ class Finding(TypedDict):
     severity: str
     recommendation: str
     hndl_priority: str
-    crypto_classification: str  # "CLASSICAL" | "NATIVE_PQC" | "HYBRID"
+    crypto_classification: str  # "CLASSICAL" | "NATIVE_PQC" | "HYBRID" | "SYMMETRIC"
     raw_metadata: Dict[str, Any]
 
 # Expanded Simulated GCP Asset Inventory data for demo mode
@@ -32,14 +39,25 @@ DEFAULT_MOCK_ASSETS: list[Dict[str, Any]] = [
         "raw_metadata": {}
     },
     {
-        "resource_name": "//cloudkms.googleapis.com/projects/pqc-demo-project/locations/us-central1/keyRings/ring-1/cryptoKeys/pqc-wrapped-hybrid",
+        "resource_name": "//cloudkms.googleapis.com/projects/pqc-demo-project/locations/us-central1/keyRings/ring-1/cryptoKeys/symmetric-kek",
         "resource_type": "kms.CryptoKey",
         "algorithm": "GOOGLE_SYMMETRIC_ENCRYPTION",
         "status": "PQC_COMPLIANT",
         "severity": "NONE",
+        "recommendation": "Compliant. Symmetric keys are quantum-resistant; no PQC migration needed.",
+        "hndl_priority": "LOW",
+        "crypto_classification": "SYMMETRIC",
+        "raw_metadata": {}
+    },
+    {
+        "resource_name": "//cloudkms.googleapis.com/projects/pqc-demo-project/locations/us-central1/keyRings/ring-1/cryptoKeys/pqc-signing-key",
+        "resource_type": "kms.CryptoKey",
+        "algorithm": "PQ_SIGN_ML_DSA_65",
+        "status": "PQC_COMPLIANT",
+        "severity": "NONE",
         "recommendation": "Compliant. No current action required.",
         "hndl_priority": "LOW",
-        "crypto_classification": "HYBRID",
+        "crypto_classification": "NATIVE_PQC",
         "raw_metadata": {}
     },
     {
@@ -48,7 +66,7 @@ DEFAULT_MOCK_ASSETS: list[Dict[str, Any]] = [
         "algorithm": "TLS_1_1",
         "status": "NON_PQC_COMPLIANT",
         "severity": "HIGH",
-        "recommendation": "Upgrade SSL Policy min TLS version to TLS 1.3 to enforce post-quantum friendly key exchanges.",
+        "recommendation": "Set min TLS version to TLS 1.3 and post_quantum_key_exchange to ENABLED to negotiate hybrid post-quantum key exchange.",
         "hndl_priority": "HIGH",
         "crypto_classification": "CLASSICAL",
         "raw_metadata": {}
@@ -66,41 +84,86 @@ DEFAULT_MOCK_ASSETS: list[Dict[str, Any]] = [
     }
 ]
 
-def classify_algorithm(algo: str, res_type: str) -> str:
-    """Classifies an algorithm into CLASSICAL, NATIVE_PQC, or HYBRID."""
+PQC_SIGNATURE_KEM_MARKERS = ["ML_DSA", "ML-DSA", "ML_KEM", "ML-KEM", "SLH_DSA", "SLH-DSA"]
+
+def classify_algorithm(algo: str, res_type: str, pq_key_exchange: bool = False) -> str:
+    """Classifies an algorithm into CLASSICAL, NATIVE_PQC, HYBRID or SYMMETRIC.
+
+    SYMMETRIC marks symmetric primitives (AES, HMAC): they are not broken by Shor's
+    algorithm, so they are quantum-resistant but are not a PQC migration target.
+    For SSL policies, TLS 1.3 only counts as HYBRID when ``pq_key_exchange`` is True
+    (the policy's ``post_quantum_key_exchange`` is ENABLED).
+    """
     algo_upper = algo.upper()
     if res_type == "kms.CryptoKey":
-        if any(c in algo_upper for c in ["ML_DSA", "ML-DSA", "ML_KEM", "ML-KEM", "SLH_DSA", "SLH-DSA"]):
+        if any(c in algo_upper for c in PQC_SIGNATURE_KEM_MARKERS):
             return "NATIVE_PQC"
-        elif "SYMMETRIC" in algo_upper or "AES" in algo_upper or "HYBRID" in algo_upper:
+        elif "XWING" in algo_upper or "X-WING" in algo_upper or "HYBRID" in algo_upper:
             return "HYBRID"
+        elif "SYMMETRIC" in algo_upper or "AES" in algo_upper or "HMAC" in algo_upper:
+            return "SYMMETRIC"
         else:
             return "CLASSICAL"
     elif res_type == "compute.SslPolicy":
-        if "TLS_1_3" in algo_upper:
-            return "HYBRID"  # TLS 1.3 supports hybrid PQC key exchange
+        if "TLS_1_3" in algo_upper and pq_key_exchange:
+            return "HYBRID"  # TLS 1.3 with hybrid X25519MLKEM768 key exchange enabled
         else:
             return "CLASSICAL"
     elif res_type == "certificatemanager.Certificate":
-        if any(c in algo_upper for c in ["ML_DSA", "ML-DSA", "ML_KEM", "ML-KEM", "SLH_DSA", "SLH-DSA", "HYBRID"]):
+        if any(c in algo_upper for c in PQC_SIGNATURE_KEM_MARKERS + ["HYBRID"]):
             return "NATIVE_PQC"
         else:
             return "CLASSICAL"
     return "CLASSICAL"
 
-def scan_kms(project_id: str) -> list[Finding]:
+def _record_error(errors: Optional[List[str]], message: str) -> None:
+    """Logs a scan error to stderr and records it so a failed scan cannot look like '0 assets'."""
+    print(f"[Error] {message}", file=sys.stderr)
+    if errors is not None:
+        errors.append(message)
+
+def get_certificate_algorithm(pem_certificate: str) -> str:
+    """Returns the public key algorithm of a PEM certificate (e.g. RSA_2048, ECDSA_secp256r1).
+
+    Returns "UNKNOWN" when the certificate has no PEM yet (e.g. a managed certificate still
+    provisioning). Raises ValueError if a non-empty PEM cannot be parsed.
+    """
+    if not pem_certificate or not pem_certificate.strip():
+        return "UNKNOWN"
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import rsa, ec, ed25519, ed448, dsa
+    try:
+        cert = x509.load_pem_x509_certificate(pem_certificate.encode("utf-8"))
+        public_key = cert.public_key()
+    except Exception as e:
+        raise ValueError(f"could not parse certificate PEM: {e}") from e
+    if isinstance(public_key, rsa.RSAPublicKey):
+        return f"RSA_{public_key.key_size}"
+    if isinstance(public_key, ec.EllipticCurvePublicKey):
+        return f"ECDSA_{public_key.curve.name}"
+    if isinstance(public_key, ed25519.Ed25519PublicKey):
+        return "ED25519"
+    if isinstance(public_key, ed448.Ed448PublicKey):
+        return "ED448"
+    if isinstance(public_key, dsa.DSAPublicKey):
+        return f"DSA_{public_key.key_size}"
+    return "UNKNOWN"
+
+def scan_kms(project_id: str, errors: Optional[List[str]] = None) -> list[Finding]:
     findings: list[Finding] = []
     try:
         from google.cloud import kms_v1
         from google.api_core.exceptions import GoogleAPICallError
         client = kms_v1.KeyManagementServiceClient()
-    except ImportError:
+    except ImportError as e:
+        _record_error(errors, f"KMS scan skipped: client library not available ({e}).")
         return []
-    except Exception:
+    except Exception as e:
+        _record_error(errors, f"KMS scan failed to create client: {e}")
         return []
 
     try:
-        locations = client.list_locations(name=f"projects/{project_id}")
+        locations = client.list_locations(request={"name": f"projects/{project_id}"})
         for loc in locations:
             try:
                 key_rings = client.list_key_rings(parent=loc.name)
@@ -109,7 +172,7 @@ def scan_kms(project_id: str) -> list[Finding]:
                     for key in crypto_keys:
                         algo = key.version_template.algorithm.name if key.version_template.algorithm else "UNKNOWN"
                         classification = classify_algorithm(algo, "kms.CryptoKey")
-                        status = "PQC_COMPLIANT" if classification in ["NATIVE_PQC", "HYBRID"] else "NON_PQC_COMPLIANT"
+                        status = "NON_PQC_COMPLIANT" if classification == "CLASSICAL" else "PQC_COMPLIANT"
                         
                         severity = "NONE"
                         hndl_priority = "LOW"
@@ -117,7 +180,12 @@ def scan_kms(project_id: str) -> list[Finding]:
                             severity = "CRITICAL" if "RSA" in algo or "EC" in algo else "HIGH"
                             hndl_priority = "IMMEDIATE" if "RSA" in algo else "MEDIUM"
                         
-                        rec = "Configure software hybrid key-wrapping pattern using classical HSM wrappers." if classification == "CLASSICAL" else "Compliant."
+                        if classification == "CLASSICAL":
+                            rec = "Configure software hybrid key-wrapping pattern using classical HSM wrappers."
+                        elif classification == "SYMMETRIC":
+                            rec = "Compliant. Symmetric keys are quantum-resistant; no PQC migration needed."
+                        else:
+                            rec = "Compliant."
                         
                         findings.append({
                             "resource_name": f"//cloudkms.googleapis.com/{key.name}",
@@ -134,32 +202,40 @@ def scan_kms(project_id: str) -> list[Finding]:
                             }
                         })
             except GoogleAPICallError as e:
-                print(f"[Warning] KMS list failed in location {loc.name}: {e.message}", file=sys.stderr)
+                _record_error(errors, f"KMS list failed in location {loc.name}: {e.message}")
+            except Exception as e:
+                _record_error(errors, f"KMS scan failed in location {loc.name}: {e}")
+    except GoogleAPICallError as e:
+        _record_error(errors, f"Failed to query locations for KMS: {e.message}")
     except Exception as e:
-        print(f"[Warning] Failed to query locations for KMS: {e}", file=sys.stderr)
+        _record_error(errors, f"Failed to query locations for KMS: {e}")
 
     return findings
 
-def scan_ssl_policies(project_id: str) -> list[Finding]:
+def scan_ssl_policies(project_id: str, errors: Optional[List[str]] = None) -> list[Finding]:
     findings: list[Finding] = []
     try:
         from google.cloud import compute_v1
         from google.api_core.exceptions import GoogleAPICallError
         ssl_client = compute_v1.SslPoliciesClient()
-    except ImportError:
+    except ImportError as e:
+        _record_error(errors, f"SSL policy scan skipped: client library not available ({e}).")
         return []
-    except Exception:
+    except Exception as e:
+        _record_error(errors, f"SSL policy scan failed to create client: {e}")
         return []
 
     try:
         policies = ssl_client.list(project=project_id)
         for policy in policies:
             tls_ver = policy.min_tls_version or "UNKNOWN"
-            classification = classify_algorithm(tls_ver, "compute.SslPolicy")
-            status = "PQC_COMPLIANT" if classification == "HYBRID" else "NON_PQC_COMPLIANT"
+            # Older compute clients do not expose this field; treat that as not enabled.
+            pq_kx = getattr(policy, "post_quantum_key_exchange", "") or ""
+            classification = classify_algorithm(tls_ver, "compute.SslPolicy", pq_key_exchange=(pq_kx == "ENABLED"))
+            status = "PQC_COMPLIANT" if classification in PQC_READY_CLASSES else "NON_PQC_COMPLIANT"
             severity = "HIGH" if classification == "CLASSICAL" else "NONE"
             hndl_priority = "HIGH" if classification == "CLASSICAL" else "LOW"
-            rec = "Upgrade SSL Policy min TLS version to TLS 1.3 to enforce post-quantum friendly key exchanges." if classification == "CLASSICAL" else "Compliant."
+            rec = "Set min TLS version to TLS 1.3 and post_quantum_key_exchange to ENABLED to negotiate hybrid post-quantum key exchange." if classification == "CLASSICAL" else "Compliant."
             
             findings.append({
                 "resource_name": f"//compute.googleapis.com/projects/{project_id}/global/sslPolicies/{policy.name}",
@@ -172,25 +248,28 @@ def scan_ssl_policies(project_id: str) -> list[Finding]:
                 "crypto_classification": classification,
                 "raw_metadata": {
                     "profile": policy.profile or "",
-                    "custom_features": list(policy.custom_features) if policy.custom_features else []
+                    "custom_features": list(policy.custom_features) if policy.custom_features else [],
+                    "post_quantum_key_exchange": pq_kx
                 }
             })
     except GoogleAPICallError as e:
-        print(f"[Warning] Compute SSL policies query failed: {e.message}", file=sys.stderr)
+        _record_error(errors, f"Compute SSL policies query failed: {e.message}")
     except Exception as e:
-        print(f"[Warning] Failed to scan SSL policies: {e}", file=sys.stderr)
+        _record_error(errors, f"Failed to scan SSL policies: {e}")
 
     return findings
 
-def scan_certificates(project_id: str) -> list[Finding]:
+def scan_certificates(project_id: str, errors: Optional[List[str]] = None) -> list[Finding]:
     findings: list[Finding] = []
     try:
         from google.cloud import certificate_manager_v1
         from google.api_core.exceptions import GoogleAPICallError
         cert_client = certificate_manager_v1.CertificateManagerClient()
-    except ImportError:
+    except ImportError as e:
+        _record_error(errors, f"Certificate scan skipped: client library not available ({e}).")
         return []
-    except Exception:
+    except Exception as e:
+        _record_error(errors, f"Certificate scan failed to create client: {e}")
         return []
 
     locations = ["global"]
@@ -198,12 +277,27 @@ def scan_certificates(project_id: str) -> list[Finding]:
         try:
             certs = cert_client.list_certificates(parent=f"projects/{project_id}/locations/{loc}")
             for cert in certs:
-                algo = "RSA_2048"
+                try:
+                    algo = get_certificate_algorithm(cert.pem_certificate)
+                except ValueError as e:
+                    _record_error(errors, f"Certificate {cert.name}: {e}")
+                    algo = "UNKNOWN"
                 classification = classify_algorithm(algo, "certificatemanager.Certificate")
-                status = "NON_PQC_COMPLIANT"
-                severity = "CRITICAL"
-                hndl_priority = "IMMEDIATE"
-                rec = "Prepare for post-quantum hybrid certificate verification and rotate to ML-DSA/hybrid certificates when supported."
+                if classification == "CLASSICAL" and algo != "UNKNOWN":
+                    status = "NON_PQC_COMPLIANT"
+                    severity = "CRITICAL"
+                    hndl_priority = "IMMEDIATE"
+                    rec = "Prepare for post-quantum hybrid certificate verification and rotate to ML-DSA/hybrid certificates when supported."
+                elif classification == "CLASSICAL":
+                    status = "NON_PQC_COMPLIANT"
+                    severity = "MEDIUM"
+                    hndl_priority = "MEDIUM"
+                    rec = "Certificate algorithm could not be determined (no PEM available or unparseable). Verify manually."
+                else:
+                    status = "PQC_COMPLIANT"
+                    severity = "NONE"
+                    hndl_priority = "LOW"
+                    rec = "Compliant."
                 
                 findings.append({
                     "resource_name": f"//certificatemanager.googleapis.com/{cert.name}",
@@ -220,14 +314,17 @@ def scan_certificates(project_id: str) -> list[Finding]:
                     }
                 })
         except GoogleAPICallError as e:
-            print(f"[Warning] Certificate Manager query failed for {loc}: {e.message}", file=sys.stderr)
+            _record_error(errors, f"Certificate Manager query failed for {loc}: {e.message}")
         except Exception as e:
-            print(f"[Warning] Failed to scan Certificate Manager: {e}", file=sys.stderr)
+            _record_error(errors, f"Failed to scan Certificate Manager: {e}")
 
     return findings
 
-def run_real_scan(project_id: str) -> list[Finding]:
-    """Runs a real read-only scan against the specified project using ADC credentials."""
+def run_real_scan(project_id: str, errors: Optional[List[str]] = None) -> list[Finding]:
+    """Runs a real read-only scan against the specified project using ADC credentials.
+
+    Non-fatal scan failures are logged and appended to ``errors`` so callers can fail the run.
+    """
     missing_deps = []
     try:
         import google.cloud.kms
@@ -258,17 +355,18 @@ def run_real_scan(project_id: str) -> list[Finding]:
         sys.exit(1)
 
     findings: list[Finding] = []
-    findings.extend(scan_kms(project_id))
-    findings.extend(scan_ssl_policies(project_id))
-    findings.extend(scan_certificates(project_id))
+    findings.extend(scan_kms(project_id, errors))
+    findings.extend(scan_ssl_policies(project_id, errors))
+    findings.extend(scan_certificates(project_id, errors))
     return findings
 
 def calculate_maturity_score(findings: list[Finding]) -> int:
-    """Computes the percentage of assets that are NATIVE_PQC or HYBRID."""
-    if not findings:
-        return 0
-    ready = sum(1 for f in findings if f.get("crypto_classification") in ["NATIVE_PQC", "HYBRID"])
-    return int((ready / len(findings)) * 100)
+    """Computes the percentage of PQC-relevant assets that are NATIVE_PQC or HYBRID.
+
+    SYMMETRIC assets (AES/HMAC) are quantum-resistant already and are excluded from the score.
+    """
+    score, _, _ = compute_maturity(findings)
+    return score
 
 def generate_cbom(findings: list[Finding]) -> dict:
     """Generates CycloneDX 1.6+ Cryptographic Bill of Materials (CBOM) document."""
@@ -374,11 +472,12 @@ def main():
     else:
         project_id = args.project
 
+    scan_errors: List[str] = []
     if args.demo:
         print("[*] Running in mock demo mode with simulated assets...")
         findings = DEFAULT_MOCK_ASSETS
     else:
-        findings = run_real_scan(project_id)
+        findings = run_real_scan(project_id, scan_errors)
 
     # Compute PQC Maturity Score
     maturity_score = calculate_maturity_score(findings)
@@ -386,7 +485,8 @@ def main():
     # Check for compliance drift before recording the new scan
     project_id_key = project_id or "pqc-demo-project"
     try:
-        from drift_tracker import check_for_drift, record_scan
+        if scan_errors:
+            raise RuntimeError("scan was incomplete; not comparing against or recording in drift history")
         drift_results = check_for_drift(project_id_key, findings)
         if drift_results["drift_detected"]:
             print("\n" + "!" * 155)
@@ -406,7 +506,7 @@ def main():
         # Record the current run
         record_scan(project_id_key, findings)
     except Exception as e:
-        print(f"[Warning] Failed to track drift / log history: {e}", file=sys.stderr)
+        print(f"[Warning] Skipped drift tracking / history logging: {e}", file=sys.stderr)
 
     # Print results to stdout as formatted table
     print("\n### GCP Post-Quantum Cryptography Compliance Report")
@@ -434,6 +534,12 @@ def main():
 
     if args.bq_export_sim:
         export_to_csv(findings, args.bq_export_sim)
+
+    if scan_errors:
+        print(f"\n[Error] Scan completed with {len(scan_errors)} error(s); the results above are INCOMPLETE:", file=sys.stderr)
+        for err in scan_errors:
+            print(f"  - {err}", file=sys.stderr)
+        sys.exit(2)
 
 if __name__ == "__main__":
     main()

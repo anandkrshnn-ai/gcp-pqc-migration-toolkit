@@ -45,7 +45,8 @@ st.markdown("Assess readiness, analyze HNDL threats, and plan cryptographic migr
 # Setup sys.path to import verification modules
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'scanners')))
-from verify_report import verify_signed_report
+from verify_report import verify_signed_report, load_trusted_public_key
+from gcp_pqc_inventory_scanner import calculate_maturity_score
 
 # Sidebar for controls & upload
 st.sidebar.header("📁 Report Source")
@@ -56,12 +57,21 @@ signed_file = "pqc_compliance_report.signed.json"
 findings: list[Dict[str, Any]] = []
 attestation_status = "Unsigned"
 
+# Signed reports are verified against a trusted public key, never the key embedded in the report.
+# Set PQC_TRUSTED_PUBKEY to the path of the signer's public key PEM (default: pqc_attestation_pub.pem).
+TRUSTED_PUBKEY_PATH = os.environ.get("PQC_TRUSTED_PUBKEY", "pqc_attestation_pub.pem")
+
 def process_loaded_data(data):
     global findings, attestation_status
-    if isinstance(data, dict) and "payload" in data and "signature" in data and "publicKey" in data:
+    if isinstance(data, dict) and "payload" in data and "signature" in data:
         # It is a signed report envelope
         findings = data["payload"]
-        is_valid = verify_signed_report(data)
+        try:
+            trusted_key = load_trusted_public_key(TRUSTED_PUBKEY_PATH)
+        except Exception:
+            attestation_status = "No Trusted Key"
+            return
+        is_valid = verify_signed_report(data, trusted_key)
         if is_valid:
             attestation_status = "Verified"
         else:
@@ -80,6 +90,8 @@ if uploaded_file is not None:
             st.sidebar.success("✅ Signature Verified. Untampered report.")
         elif attestation_status == "Invalid/Tampered":
             st.sidebar.error("❌ INVALID SIGNATURE! Report tampered.")
+        elif attestation_status == "No Trusted Key":
+            st.sidebar.warning(f"Signature not checked: trusted public key '{TRUSTED_PUBKEY_PATH}' not found.")
         else:
             st.sidebar.info("Loaded unsigned report.")
     except Exception as e:
@@ -112,14 +124,14 @@ else:
                 "raw_metadata": {}
             },
             {
-                "resource_name": "//cloudkms.googleapis.com/projects/pqc-demo-project/locations/us-central1/keyRings/ring-1/cryptoKeys/pqc-wrapped-hybrid",
+                "resource_name": "//cloudkms.googleapis.com/projects/pqc-demo-project/locations/us-central1/keyRings/ring-1/cryptoKeys/symmetric-kek",
                 "resource_type": "kms.CryptoKey",
                 "algorithm": "GOOGLE_SYMMETRIC_ENCRYPTION",
                 "status": "PQC_COMPLIANT",
                 "severity": "NONE",
-                "recommendation": "Compliant.",
+                "recommendation": "Compliant. Symmetric keys are quantum-resistant; no PQC migration needed.",
                 "hndl_priority": "LOW",
-                "crypto_classification": "HYBRID",
+                "crypto_classification": "SYMMETRIC",
                 "raw_metadata": {}
             }
         ]
@@ -130,15 +142,17 @@ if attestation_status == "Verified":
     st.sidebar.markdown("**Status:** :green[✅ Verified Attested Report]")
 elif attestation_status == "Invalid/Tampered":
     st.sidebar.markdown("**Status:** :red[❌ TAMPERED / INVALID]")
+elif attestation_status == "No Trusted Key":
+    st.sidebar.markdown("**Status:** :orange[⚠️ Unverified (no trusted public key)]")
 else:
     st.sidebar.markdown("**Status:** :orange[⚠️ Unsigned]")
 
 # Summary metrics
 total_assets = len(findings)
 compliant_count = sum(1 for f in findings if f.get("crypto_classification") in ["NATIVE_PQC", "HYBRID"])
-non_compliant_count = total_assets - compliant_count
+non_compliant_count = sum(1 for f in findings if f.get("status") != "PQC_COMPLIANT")
 critical_count = sum(1 for f in findings if f.get("severity") == "CRITICAL")
-pqc_ready_percentage = int((compliant_count / total_assets) * 100) if total_assets > 0 else 0
+pqc_ready_percentage = calculate_maturity_score(findings)
 
 m1, m2, m3, m4 = st.columns(4)
 with m1:
@@ -206,7 +220,7 @@ with tab1:
         # Markdown exporter logic
         md_report = "# GCP Post-Quantum Migration Audit Report\n\n"
         md_report += f"**PQC Maturity Score**: {pqc_ready_percentage}%\n"
-        md_report += f"**Total Audited**: {total_assets} | **Compliant**: {compliant_count} | **Non-Compliant**: {non_compliant_count}\n\n"
+        md_report += f"**Total Audited**: {total_assets} | **Compliant**: {total_assets - non_compliant_count} | **Non-Compliant**: {non_compliant_count}\n\n"
         md_report += "## Findings Registry\n"
         for f in findings:
             md_report += f"### Resource: `{f.get('resource_name')}`\n"
@@ -287,7 +301,16 @@ with tab2:
     
     try:
         from drift_tracker import get_scan_history, check_for_drift
-        project_id_key = "pqc-demo-project"
+        # Derive the project from the loaded findings (resource names contain "projects/<id>/")
+        import re
+        project_ids = []
+        for _f in findings:
+            _m = re.search(r"projects/([^/]+)", _f.get("resource_name", ""))
+            if _m and _m.group(1) not in project_ids:
+                project_ids.append(_m.group(1))
+        project_id_key = project_ids[0] if project_ids else "pqc-demo-project"
+        if len(project_ids) > 1:
+            project_id_key = st.selectbox("Project", project_ids)
         history = get_scan_history(project_id_key)
         
         if history:

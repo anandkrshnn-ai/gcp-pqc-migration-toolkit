@@ -1,15 +1,29 @@
+import argparse
 import json
 import sys
 import os
 from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives import serialization
 from cryptography.exceptions import InvalidSignature
 
-def verify_signed_report(signed_envelope: dict) -> bool:
-    """Verifies the Ed25519 signature of the compliance report envelope."""
+def load_trusted_public_key(path: str) -> ed25519.Ed25519PublicKey:
+    """Loads a trusted Ed25519 public key from a PEM file obtained out-of-band from the signer."""
+    with open(path, "rb") as f:
+        key = serialization.load_pem_public_key(f.read())
+    if not isinstance(key, ed25519.Ed25519PublicKey):
+        raise ValueError("Trusted public key is not an Ed25519 key")
+    return key
+
+def verify_signed_report(signed_envelope: dict, trusted_public_key: ed25519.Ed25519PublicKey) -> bool:
+    """Verifies the Ed25519 signature of the compliance report envelope.
+
+    The signature is checked against ``trusted_public_key`` supplied by the caller. The
+    ``publicKey`` embedded in the envelope is never trusted, since anyone who edits a report
+    can re-sign it with their own key and embed that key.
+    """
     try:
         findings = signed_envelope["payload"]
         signature_hex = signed_envelope["signature"]
-        pub_key_hex = signed_envelope["publicKey"]
         algo = signed_envelope.get("algorithm", "Ed25519")
     except KeyError as e:
         print(f"[Error] Invalid signed report structure: Missing field {e}", file=sys.stderr)
@@ -21,17 +35,11 @@ def verify_signed_report(signed_envelope: dict) -> bool:
 
     try:
         signature = bytes.fromhex(signature_hex)
-        pub_key_bytes = bytes.fromhex(pub_key_hex)
     except ValueError as e:
-        print(f"[Error] Invalid hex formatting in key or signature: {e}", file=sys.stderr)
+        print(f"[Error] Invalid hex formatting in signature: {e}", file=sys.stderr)
         return False
 
-    try:
-        # Load raw public key bytes
-        public_key = ed25519.Ed25519PublicKey.from_public_bytes(pub_key_bytes)
-    except Exception as e:
-        print(f"[Error] Failed to load public key: {e}", file=sys.stderr)
-        return False
+    public_key = trusted_public_key
 
     # Canonicalize payload for matching deterministic representation
     # Deterministic JSON serialization
@@ -44,12 +52,20 @@ def verify_signed_report(signed_envelope: dict) -> bool:
         return False
 
 def main():
-    report_path = "pqc_compliance_report.signed.json"
-    if len(sys.argv) > 1:
-        report_path = sys.argv[1]
+    parser = argparse.ArgumentParser(description="Verify a signed PQC compliance report against a trusted public key.")
+    parser.add_argument("report", nargs="?", default="pqc_compliance_report.signed.json", help="Path to the signed report JSON.")
+    parser.add_argument("--pubkey", required=True, help="Path to the trusted Ed25519 public key PEM (e.g. pqc_attestation_pub.pem), obtained out-of-band.")
+    args = parser.parse_args()
+    report_path = args.report
 
     if not os.path.exists(report_path):
         print(f"[Error] Signed report file '{report_path}' not found.", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        trusted_key = load_trusted_public_key(args.pubkey)
+    except Exception as e:
+        print(f"[Error] Failed to load trusted public key '{args.pubkey}': {e}", file=sys.stderr)
         sys.exit(1)
 
     try:
@@ -60,7 +76,7 @@ def main():
         sys.exit(1)
 
     print(f"[*] Verifying cryptographic signature on: {report_path}")
-    is_valid = verify_signed_report(signed_envelope)
+    is_valid = verify_signed_report(signed_envelope, trusted_key)
     
     if is_valid:
         print("[SUCCESS] Cryptographic Signature: VALID. Report contents are untampered and verified.")

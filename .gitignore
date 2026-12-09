@@ -31,4 +31,7 @@ pqc_cbom.json
 *.pem
 pqc_drift_history.db
 remediation/
+pr_body.md
 
+# Packaging
+*.egg-info/

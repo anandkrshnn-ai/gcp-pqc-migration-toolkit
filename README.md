@@ -34,14 +34,14 @@ The GCP PQC Migration Toolkit helps security and platform teams inventory crypto
   - Prioritizes actions using risk signals (data sensitivity, exposure, regulatory context).
 
 - **PQC Maturity Score**
-  - Computes a per-project **PQC Maturity Score**: the percentage of cryptographic assets already on native or hybrid PQC.
+  - Computes a per-project **PQC Maturity Score**: the percentage of cryptographic assets already on native or hybrid PQC. Symmetric keys (AES/HMAC) are quantum-resistant already and are classified `SYMMETRIC`; they are excluded from the score. A TLS 1.3 SSL policy only counts as hybrid PQC when its `post_quantum_key_exchange` is `ENABLED`.
   - Provides a high-level view of readiness across projects and environments.
 
 - **Compliance & planning artifacts**
   - Generates structured JSON reports suitable for:
     - Internal risk reviews
     - Architecture and migration planning
-    - Auditor evidence (with upcoming CBOM export support)
+    - Auditor evidence (including CycloneDX 1.6+ CBOM export)
   - Aligns with emerging standards and guidance (NIST PQC algorithms, EN 18031, NIS2-style cryptographic inventory expectations).
 
 ### GCP PQC primitives in scope
@@ -64,7 +64,7 @@ The toolkit is updated to reflect **native PQC support in GCP**, not just theore
 ## 2. What this Toolkit does NOT do
 
 - **No Native Hardware PQC**: This toolkit **cannot** provision native post-quantum hardware-backed (HSM) keys in Cloud KMS, as the GCP platform does not natively support them.
-- **No Auto-Remediation**: The scanner is read-only. It does **not** automatically migrate keys, rotate ciphers, or rewrite application code.
+- **No Direct Changes to Your Cloud Resources**: The scanner is read-only. It does **not** migrate keys, rotate ciphers, or rewrite application code. It only *generates* remediation manifests (Terraform, org policies, gcloud scripts), and the optional CI workflow (see section 5) opens a Pull Request with them for human review; nothing is applied automatically.
 - **No Precise Timelines**: Qubit estimation is based on academic resource models. It does not predict exactly when a cryptanalytically useful quantum computer will be built.
 
 ---
@@ -102,6 +102,8 @@ gcp-pqc-scan --project YOUR_PROJECT_ID
 gcp-pqc-scan --demo
 ```
 
+Real scans exit with a non-zero status (2) if any KMS, SSL policy or certificate query fails, so a failed scan cannot be mistaken for "0 assets".
+
 ### 2. Estimate HNDL Quantum Breach Risks
 Analyze the logical/physical qubits required for RSA-2048:
 ```bash
@@ -122,7 +124,7 @@ This toolkit includes an automated GitHub Action workflow `.github/workflows/pqc
 
 ### Setup Pull Request Automation:
 1. Ensure the `gh` CLI is installed and authenticated in your environment (or uses `GITHUB_TOKEN` inside GitHub Actions).
-2. Configure GCP Service Account credentials as GitHub secrets if running scans against live project resources.
+2. Configure a read-only GCP Service Account key as the `GCP_SA_KEY` GitHub secret and (optionally) the target project as the `GCP_PROJECT_ID` repository variable. Without `GCP_SA_KEY` the scheduled workflow skips the scan with an explicit notice instead of falling back to demo data.
 3. The pipeline will:
    - Run the PQC scanner to audit KMS keys, SSL policies, and certificates.
    - Detect compliance drift vs. previous baseline snapshots.

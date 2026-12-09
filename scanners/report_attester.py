@@ -11,6 +11,10 @@ def load_or_create_keys():
     """Loads or generates Ed25519 keypair for attestation signing."""
     if os.path.exists(KEY_PATH) and os.path.exists(PUB_KEY_PATH):
         try:
+            try:
+                os.chmod(KEY_PATH, 0o600)  # tighten permissions on keys created by older versions
+            except OSError:
+                pass
             with open(KEY_PATH, "rb") as f:
                 private_key = serialization.load_pem_private_key(f.read(), password=None)
             with open(PUB_KEY_PATH, "rb") as f:
@@ -24,12 +28,18 @@ def load_or_create_keys():
     public_key = private_key.public_key()
 
     # Save keys
-    with open(KEY_PATH, "wb") as f:
+    # Private key must be readable by the owner only (0600)
+    fd = os.open(KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
         f.write(private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption()
         ))
+    try:
+        os.chmod(KEY_PATH, 0o600)  # os.open's mode is ignored if the file already existed
+    except OSError:
+        pass
     with open(PUB_KEY_PATH, "wb") as f:
         f.write(public_key.public_bytes(
             encoding=serialization.Encoding.PEM,
